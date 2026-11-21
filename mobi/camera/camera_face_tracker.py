@@ -92,7 +92,7 @@ class CameraFaceTracker:
             self.logger.warning("MediaPipe Hands unavailable; hand gesture detection disabled: %s", exc)
             self._hand_detector = None
 
-    def read(self) -> FaceTrackResult:
+    def read(self, prioritize_hands: bool = False) -> FaceTrackResult:
         if self.mock:
             return self._mock_result()
 
@@ -101,10 +101,16 @@ class CameraFaceTracker:
 
         frame = self._camera.capture_array()
         self._frame_count += 1
-        if self._frame_count % self.config.detect_every_n_frames != 0:
+        if prioritize_hands:
+            self._last_hand_gesture = self._detect_hand_gesture(frame)
+            if self._last_hand_gesture != HandGesture.UNKNOWN:
+                return self._mark_lost_if_needed()
+
+        if not prioritize_hands and self._frame_count % self.config.detect_every_n_frames != 0:
             return self._mark_lost_if_needed()
 
-        self._last_hand_gesture = self._detect_hand_gesture(frame)
+        if not prioritize_hands:
+            self._last_hand_gesture = self._detect_hand_gesture(frame)
 
         if self._face_detector is None:
             return self._mark_lost_if_needed()
@@ -190,7 +196,6 @@ class CameraFaceTracker:
 
         extended = self._extended_fingers(landmarks)
         gesture = self._classify_rps_gesture(extended, landmarks)
-        self.logger.debug("hand gesture: %s fingers=%s area=%.2f", gesture.value, extended, area)
         return gesture
 
     def _classify_rps_gesture(self, extended: dict[str, bool], landmarks) -> HandGesture:

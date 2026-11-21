@@ -32,6 +32,32 @@ class LiveEvent:
     text: str = ""
 
 
+def normalize_spoken_command(text: str) -> str:
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def is_rps_command(text: str) -> bool:
+    return "가위바위보" in normalize_spoken_command(text)
+
+
+def is_song_request(text: str) -> bool:
+    normalized = normalize_spoken_command(text)
+    return "노래" in normalized and any(
+        word in normalized for word in ("불러", "틀어", "들려", "재생")
+    )
+
+
+def song_choice_from_text(text: str) -> int | None:
+    normalized = normalize_spoken_command(text)
+    if any(word in normalized for word in ("1번", "일번", "일본", "첫번째", "첫째", "신스", "팝", "베이스")):
+        return 1
+    if any(word in normalized for word in ("2번", "이번", "이반", "두번째", "둘째", "정통힙합", "정통")):
+        return 2
+    if any(word in normalized for word in ("3번", "삼번", "세번째", "셋째", "신나는힙합", "신나는")):
+        return 3
+    return None
+
+
 def is_allowed_speaker_name(name: str) -> bool:
     lowered = name.lower()
     if "hdmi" in lowered or "vc4" in lowered:
@@ -94,9 +120,17 @@ class GeminiLiveController:
         self._mic_muted = threading.Event()
         self._running = threading.Event()
         self._speaking = threading.Event()
+        self._local_audio_playing = threading.Event()
+        self._stop_local_audio_requested = threading.Event()
+        self._discard_model_turn = threading.Event()
         self._events: queue.Queue[LiveEvent] = queue.Queue()
         self._say_queue: queue.Queue[str] = queue.Queue()
         self._audio_file_queue: queue.Queue[str] = queue.Queue()
+        self._current_file_player: asyncio.subprocess.Process | None = None
+        self._current_stream_player: asyncio.subprocess.Process | None = None
+        self._local_audio_started_at: float | None = None
+        self._last_local_audio_duration_s = 0.0
+        self._song_choice_until = 0.0
         self._suppress_output_until = 0.0
         self.last_activity_at = time.monotonic()
 
@@ -112,15 +146,28 @@ class GeminiLiveController:
     def mic_muted(self) -> bool:
         return self._mic_muted.is_set()
 
+    @property
+    def local_audio_playing(self) -> bool:
+        return self._local_audio_playing.is_set()
+
+    @property
+    def last_local_audio_duration_s(self) -> float:
+        return self._last_local_audio_duration_s
+
     def mark_activity(self, now: float | None = None) -> None:
         self.last_activity_at = now if now is not None else time.monotonic()
 
     def start(self, intro_text: str | None = None) -> None:
         if self.mock or not self.config.enabled or self.running:
+            self.logger.info(
+                "Live start skipped: mock=%s enabled=%s running=%s",
+                self.mock, self.config.enabled, self.running,
+            )
             return
         self.last_activity_at = time.monotonic()
         self._mic_muted.clear()
         self._speaking.clear()
+        self._song_choice_until = 0.0
         self._suppress_output_until = 0.0
         while True:
             try:
@@ -133,6 +180,7 @@ class GeminiLiveController:
         self._thread.start()
 
     def stop(self) -> None:
+        self.stop_local_audio()
         if self._loop is not None and self._stop_event is not None and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._stop_event.set)
 
@@ -151,6 +199,20 @@ class GeminiLiveController:
         self._suppress_output_until = max(self._suppress_output_until, time.monotonic() + duration_s)
         self.mark_activity()
 
+    def interrupt_model_output(self, duration_s: float = 2.0) -> None:
+        self.suppress_output(duration_s)
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._terminate_current_stream_player)
+        else:
+            self._terminate_current_stream_player()
+        if self._speaking.is_set() and not self._local_audio_playing.is_set():
+            self._discard_model_turn.set()
+            self._speaking.clear()
+
+    def suppress_next_model_turn(self, duration_s: float = 2.0) -> None:
+        self._discard_model_turn.set()
+        self.interrupt_model_output(duration_s)
+
     def say(self, text: str) -> None:
         if text:
             self._say_queue.put(text)
@@ -162,8 +224,26 @@ class GeminiLiveController:
         if not audio_path.exists():
             self._events.put(LiveEvent(LiveEventType.ERROR, f"audio file not found: {audio_path}"))
             return
+        self._stop_local_audio_requested.clear()
+        self._local_audio_playing.set()
         self._audio_file_queue.put(str(audio_path))
         self.mark_activity()
+
+    def stop_local_audio(self) -> None:
+        self._stop_local_audio_requested.set()
+        while True:
+            try:
+                self._audio_file_queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._terminate_current_file_player)
+        else:
+            self._terminate_current_file_player()
+        if self._current_file_player is None and self._local_audio_started_at is None:
+            self._speaking.clear()
+            self._local_audio_playing.clear()
+            self.mark_activity()
 
     def drain_events(self) -> list[LiveEvent]:
         events: list[LiveEvent] = []
@@ -181,10 +261,12 @@ class GeminiLiveController:
         try:
             asyncio.run(self._run())
         except Exception as exc:
+            self.logger.error("Gemini Live session failed: %s", exc)
             self._events.put(LiveEvent(LiveEventType.ERROR, str(exc)))
         finally:
             self._running.clear()
             self._speaking.clear()
+            self._discard_model_turn.clear()
             self._events.put(LiveEvent(LiveEventType.STOPPED))
 
     async def _run(self) -> None:
@@ -230,9 +312,13 @@ class GeminiLiveController:
         arecord = await self._start_arecord(record_device)
         player: asyncio.subprocess.Process | None = None
 
+        self.logger.info("Gemini Live connecting: model=%s voice=%s", self.config.model, self.config.voice)
         async with client.aio.live.connect(model=self.config.model, config=config) as session:
+            self.logger.info("Gemini Live connected")
+
             async def send_mic() -> None:
                 chunk_size = int(16000 * 2 * (self.config.chunk_ms / 1000.0))
+                first_chunk_sent = False
                 assert arecord.stdout is not None
                 try:
                     while self._stop_event is not None and not self._stop_event.is_set():
@@ -245,9 +331,12 @@ class GeminiLiveController:
                                 message = stderr.decode(errors="replace").strip()
                                 raise RuntimeError(message or "arecord stopped unexpectedly")
                             return
-                        if self._mic_muted.is_set() or self._speaking.is_set():
+                        if self._mic_muted.is_set() or self._speaking.is_set() or self._local_audio_playing.is_set():
                             continue
                         await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm"))
+                        if not first_chunk_sent:
+                            self.logger.info("Gemini Live microphone audio sent (first chunk)")
+                            first_chunk_sent = True
                 finally:
                     try:
                         await session.send_realtime_input(audio_stream_end=True)
@@ -271,18 +360,46 @@ class GeminiLiveController:
                         path = await asyncio.to_thread(self._audio_file_queue.get, True, 0.1)
                     except queue.Empty:
                         continue
-                    self._speaking.set()
-                    self._emit(LiveEventType.SPEAKING_STARTED)
-                    try:
-                        file_player = await self._start_file_player(play_target, path)
-                        try:
-                            await asyncio.wait_for(file_player.wait(), timeout=8.0)
-                        except asyncio.TimeoutError:
-                            self.logger.warning("audio file playback did not exit cleanly; killing")
-                            file_player.kill()
-                            await file_player.wait()
-                    finally:
+                    if self._stop_local_audio_requested.is_set():
+                        self._local_audio_playing.clear()
                         self._speaking.clear()
+                        self.mark_activity()
+                        continue
+                    self._speaking.set()
+                    self._local_audio_playing.set()
+                    self._emit(LiveEventType.SPEAKING_STARTED)
+                    playback_started_at = time.monotonic()
+                    self._local_audio_started_at = playback_started_at
+                    try:
+                        self.logger.info("playing local audio file: %s", path)
+                        file_player = await self._start_file_player(play_target, path)
+                        self._current_file_player = file_player
+                        if self._stop_local_audio_requested.is_set():
+                            file_player.terminate()
+                        await file_player.wait()
+                        if file_player.returncode and not self._stop_local_audio_requested.is_set():
+                            stderr = b""
+                            if file_player.stderr is not None:
+                                stderr = await file_player.stderr.read()
+                            message = stderr.decode(errors="replace").strip()
+                            self._emit(
+                                LiveEventType.ERROR,
+                                message or f"audio playback failed ({file_player.returncode}): {path}",
+                            )
+                    finally:
+                        playback_finished_at = time.monotonic()
+                        played_duration = max(0.0, playback_finished_at - playback_started_at)
+                        self._last_local_audio_duration_s = played_duration
+                        self._local_audio_started_at = None
+                        self._current_file_player = None
+                        self._local_audio_playing.clear()
+                        self._speaking.clear()
+                        self.mark_activity(playback_finished_at)
+                        self.logger.info(
+                            "local audio finished: played=%.2fs interrupted=%s",
+                            played_duration,
+                            self._stop_local_audio_requested.is_set(),
+                        )
                         self._emit(LiveEventType.SPEAKING_ENDED)
 
             async def receive_and_play() -> None:
@@ -295,17 +412,61 @@ class GeminiLiveController:
                         if server_content and server_content.input_transcription:
                             text = server_content.input_transcription.text or ""
                             if text:
+                                now = time.monotonic()
+                                if is_song_request(text):
+                                    self._song_choice_until = now + 20.0
+                                song_choice = song_choice_from_text(text)
+                                local_song_choice = (
+                                    song_choice is not None
+                                    and (
+                                        now <= self._song_choice_until
+                                        or "노래" in normalize_spoken_command(text)
+                                    )
+                                )
+                                if is_rps_command(text):
+                                    self.logger.info("intercepting local RPS command before model playback: %s", text)
+                                    self._discard_model_turn.set()
+                                    self._suppress_output_until = max(
+                                        self._suppress_output_until,
+                                        now + 2.0,
+                                    )
+                                if local_song_choice:
+                                    self.logger.info(
+                                        "intercepting local song choice %s before model playback: %s",
+                                        song_choice,
+                                        text,
+                                    )
+                                    self._song_choice_until = 0.0
+                                    self._discard_model_turn.set()
+                                    self._suppress_output_until = max(
+                                        self._suppress_output_until,
+                                        now + 2.0,
+                                    )
                                 self._emit(LiveEventType.INPUT_TEXT, text)
+                        discard_output = (
+                            self._discard_model_turn.is_set()
+                            or self._local_audio_playing.is_set()
+                            or time.monotonic() < self._suppress_output_until
+                        )
+                        if discard_output and player is not None:
+                            await self._stop_process(player)
+                            player = None
+                            self._current_stream_player = None
+                            if self._speaking.is_set() and not self._local_audio_playing.is_set():
+                                self._speaking.clear()
+                                self._emit(LiveEventType.SPEAKING_ENDED)
                         if server_content and server_content.output_transcription:
                             text = server_content.output_transcription.text or ""
-                            if text:
+                            if text and not discard_output:
                                 self._emit(LiveEventType.OUTPUT_TEXT, text)
-                        if message.data and time.monotonic() >= self._suppress_output_until:
+                        if message.data and not discard_output:
                             if not self._speaking.is_set():
+                                self.logger.info("Gemini Live model audio received; starting playback")
                                 self._speaking.set()
                                 self._emit(LiveEventType.SPEAKING_STARTED)
                             if player is None or player.returncode is not None:
                                 player = await self._start_player(play_target)
+                                self._current_stream_player = player
                             assert player.stdin is not None
                             player.stdin.write(message.data)
                             await player.stdin.drain()
@@ -319,6 +480,8 @@ class GeminiLiveController:
                                     player.kill()
                                     await player.wait()
                                 player = None
+                                self._current_stream_player = None
+                            self._discard_model_turn.clear()
                             if self._speaking.is_set():
                                 self._speaking.clear()
                                 self._emit(LiveEventType.SPEAKING_ENDED)
@@ -412,6 +575,17 @@ class GeminiLiveController:
             *command,
             stderr=asyncio.subprocess.PIPE,
         )
+
+    def _terminate_current_file_player(self) -> None:
+        player = self._current_file_player
+        if player is not None and player.returncode is None:
+            player.terminate()
+
+    def _terminate_current_stream_player(self) -> None:
+        player = self._current_stream_player
+        if player is not None and player.returncode is None:
+            player.terminate()
+        self._current_stream_player = None
 
     async def _stop_process(self, process: asyncio.subprocess.Process) -> None:
         if process.returncode is not None:

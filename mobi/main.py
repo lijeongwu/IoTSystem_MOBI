@@ -7,7 +7,13 @@ import time
 import pygame
 
 from mobi.actuators.tail_servo import TailServo
-from mobi.audio_live import GeminiLiveController, LiveEventType
+from mobi.audio_live import (
+    GeminiLiveController,
+    LiveEventType,
+    is_rps_command,
+    is_song_request,
+    song_choice_from_text,
+)
 from mobi.camera.camera_face_tracker import CameraFaceTracker, FaceTrackResult, HandGesture
 from mobi.config import BehaviorConfig, CameraConfig, DisplayConfig, LiveConversationConfig, MpuConfig, RobotConfig, TailConfig, TouchConfig
 from mobi.core.behavior_manager import BehaviorManager
@@ -36,6 +42,7 @@ class MobiApp:
         self._wake_block_until = 0.0
         self._space_handled_at = 0.0
         self._dizzy_audio_until = 0.0
+        self._song_choice_until = 0.0
         self._gun_aim_until = 0.0
         self._gun_hit_until = 0.0
         self._manual_gaze_mode = False
@@ -48,7 +55,7 @@ class MobiApp:
                 events = self.face.tick()
                 self._handle_keys(events)
 
-                face_result = self.camera.read()
+                face_result = self.camera.read(prioritize_hands=self.rps.active)
                 shake = self.mpu.shake_detected()
                 hand_gesture = self.camera.hand_gesture()
                 now = time.monotonic()
@@ -64,7 +71,13 @@ class MobiApp:
                         self.face.set_gaze(0.0, 0.0)
                         continue
 
-                if self.live.running and (self.live.speaking or self.live.mic_muted or self.rps.active or now < self._gun_hit_until):
+                if self.live.running and (
+                    self.live.speaking
+                    or self.live.local_audio_playing
+                    or self.live.mic_muted
+                    or self.rps.active
+                    or now < self._gun_hit_until
+                ):
                     self.live.mark_activity(now)
 
                 if self.live.running and now - self.live.last_activity_at >= self.config.live.sleep_after_s:
@@ -74,10 +87,11 @@ class MobiApp:
 
                 if shake and now >= self._dizzy_audio_until:
                     self._dizzy_audio_until = now + self.config.behavior.dizzy_duration_s
-                    self.live.play_audio_file(self.config.live.dizzy_audio)
+                    self.behavior.trigger(Expression.DIZZY, self.config.behavior.dizzy_duration_s)
+                    self._play_local_audio(self.config.live.dizzy_audio, block_live_reply=False)
 
                 if not self.rps.active and hand_gesture == HandGesture.GUN:
-                    self._gun_aim_until = now + 3.0
+                    self._gun_aim_until = now + self.config.behavior.gun_aim_window_s
                     self.behavior.trigger(Expression.FEAR, 0.45)
 
                 if self.rps.active and hand_gesture == HandGesture.GUN:
@@ -90,7 +104,7 @@ class MobiApp:
                     gaze_x = self.behavior.gaze_x
                     gaze_y = self.behavior.gaze_y
                 else:
-                    if not self.rps.active:
+                    if not self.rps.active and not self.live.local_audio_playing:
                         self.live.mute_mic(False)
                     self.tail.wag(now)
                     touch_event = self.touch.read_event()
@@ -115,7 +129,7 @@ class MobiApp:
                             self.live.mute_mic(False)
                         self.face.set_overlay(None)
                         expression, gaze_x, gaze_y = self.behavior.update(face_result, shake)
-                        if self.live.speaking:
+                        if self.live.speaking and not self.live.local_audio_playing:
                             expression = Expression.SPEAKING
 
                 self.face.set_expression(expression)
@@ -177,6 +191,11 @@ class MobiApp:
                 self.behavior.trigger(Expression.FEAR, 1.2)
                 continue
 
+            if event.key == pygame.K_s:
+                self.logger.info("stopping local audio playback")
+                self.live.stop_local_audio()
+                continue
+
             if event.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN):
                 self._manual_gaze_mode = True
                 gx = self.behavior.gaze_x
@@ -228,7 +247,7 @@ class MobiApp:
         self.face.set_expression(Expression.LOOK if face_result.seen else Expression.IDLE)
         self.face.set_gaze(face_result.gaze_x if face_result.seen else 0.0, face_result.gaze_y if face_result.seen else 0.0)
         self.live.start()
-        self.live.play_audio_file(self.config.live.wake_audio)
+        self._play_local_audio(self.config.live.wake_audio, block_live_reply=False)
 
     def _go_to_sleep(self) -> None:
         if self._sleeping:
@@ -240,6 +259,7 @@ class MobiApp:
         self._gun_aim_until = 0.0
         self._gun_hit_until = 0.0
         self._dizzy_audio_until = 0.0
+        self._song_choice_until = 0.0
         self.live.stop()
         self.live.join(timeout=1.0)
         self.live.mute_mic(False)
@@ -258,20 +278,28 @@ class MobiApp:
             elif event.type == LiveEventType.INPUT_TEXT:
                 text = event.text.replace(" ", "")
                 self.logger.info("Live input: %s", event.text)
-                if "가위바위보" in text and not self.rps.active and not self._sleeping:
+                if is_song_request(text) and not self._sleeping:
+                    self._song_choice_until = now + 20.0
+                song_choice = self._song_choice_from_text(event.text, now)
+                if song_choice is not None and not self._sleeping:
+                    self.logger.info("playing song choice %s", song_choice)
+                    self._song_choice_until = 0.0
+                    self._play_local_audio(self._song_audio_path(song_choice), block_live_reply=True)
+                if is_rps_command(event.text) and not self.rps.active and not self._sleeping:
                     self.logger.info("starting RPS from voice")
                     self.behavior.stop_speaking()
-                    self.live.suppress_output(1.2)
+                    self.live.suppress_next_model_turn(2.0)
                     self.rps.start()
                     self.live.mute_mic(True)
                 if self._is_bang(event.text) and now <= self._gun_aim_until and not self._sleeping:
                     self.logger.info("bang/tang detected after gun gesture; playing dead")
                     hit_duration = self.config.behavior.gun_hit_duration_s
-                    self.live.suppress_output(1.0)
+                    self.live.stop_local_audio()
                     self._gun_aim_until = 0.0
                     self._gun_hit_until = now + hit_duration
                     self.behavior.trigger(Expression.DEAD, hit_duration)
                     self.tail.droop()
+                    self._play_local_audio(self.config.live.gun_hit_audio, block_live_reply=True)
 
     def _play_rps_audio_cue(self, cue: str) -> None:
         audio_by_cue = {
@@ -282,14 +310,44 @@ class MobiApp:
         }
         path = audio_by_cue.get(cue)
         if path:
-            self.live.play_audio_file(path)
+            self._play_local_audio(path, block_live_reply=False)
+
+    def _play_local_audio(self, path: str, block_live_reply: bool) -> None:
+        if block_live_reply:
+            self.live.suppress_next_model_turn(2.0)
+        else:
+            self.live.interrupt_model_output(2.0)
+        self.live.mute_mic(True)
+        self.live.play_audio_file(path)
+
+    def _song_audio_path(self, choice: int) -> str:
+        return {
+            1: self.config.live.song_1_audio,
+            2: self.config.live.song_2_audio,
+            3: self.config.live.song_3_audio,
+        }[choice]
+
+    def _song_choice_from_text(self, text: str, now: float) -> int | None:
+        if now > self._song_choice_until and "노래" not in text:
+            return None
+        return song_choice_from_text(text)
 
     @staticmethod
     def _is_bang(text: str) -> bool:
-        for word in text.split():
-            if word.strip(".,!?~…") in ("빵", "탕"):
-                return True
-        return False
+        normalized = "".join(ch for ch in text if ch.isalnum())
+        bang_words = (
+            "빵",
+            "빵야",
+            "방",
+            "탕",
+            "당",
+            "팡",
+            "빵빵",
+            "탕탕",
+            "쾅",
+            "꽝",
+        )
+        return any(word in normalized for word in bang_words)
 
     def _dispatch_expression_triggers(self, expression: Expression, face_result: FaceTrackResult) -> None:
         if expression == Expression.LOOK and face_result.seen:

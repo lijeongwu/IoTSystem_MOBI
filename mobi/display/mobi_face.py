@@ -215,8 +215,13 @@ class MobiFace:
         pygame.draw.ellipse(self.screen, (210, 235, 232), small_shine)
 
     def _draw_sleepy_eye(self, x: int, y: int, t: float) -> None:
-        lift = int(math.sin(t * 1.5) * 4)
-        pygame.draw.arc(self.screen, (94, 70, 52), (x - 106, y - 38 + lift, 212, 104), 0.12, math.pi - 0.12, 10)
+        del t
+        color = (94, 70, 52)
+        half_width = 86
+        thickness = 12
+        pygame.draw.line(self.screen, color, (x - half_width, y), (x + half_width, y), thickness)
+        pygame.draw.circle(self.screen, color, (x - half_width, y), thickness // 2)
+        pygame.draw.circle(self.screen, color, (x + half_width, y), thickness // 2)
 
     def _draw_spiral_eye(self, x: int, y: int, t: float) -> None:
         socket = pygame.Rect(0, 0, 104, 130)
