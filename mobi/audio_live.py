@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import struct
 import logging
 import os
 from pathlib import Path
@@ -26,6 +27,29 @@ class LiveEventType(str, Enum):
     STOPPED = "stopped"
 
 
+class MicNoiseGate:
+    """Keep PCM timing intact while suppressing quiet input between phrases."""
+
+    def __init__(self, threshold: int, hold_ms: int = 300):
+        self.threshold = max(0, threshold)
+        self.hold_samples = int(16000 * hold_ms / 1000)
+        self.remaining = 0
+
+    def process(self, pcm: bytes) -> bytes:
+        count = len(pcm) // 2
+        if not count or not self.threshold:
+            return pcm
+        samples = struct.unpack(f"<{count}h", pcm)
+        rms = (sum(sample * sample for sample in samples) / count) ** 0.5
+        if rms >= self.threshold:
+            self.remaining = self.hold_samples
+            return pcm
+        if self.remaining > 0:
+            self.remaining = max(0, self.remaining - count)
+            return pcm
+        return bytes(len(pcm))
+
+
 @dataclass(frozen=True)
 class LiveEvent:
     type: LiveEventType
@@ -37,7 +61,9 @@ def normalize_spoken_command(text: str) -> str:
 
 
 def is_rps_command(text: str) -> bool:
-    return "가위바위보" in normalize_spoken_command(text)
+    normalized = normalize_spoken_command(text)
+    aliases = ("가위바위보", "가위바이보", "가위바위뽀", "가위바위포", "가위바위봐", "가위바위부")
+    return any(alias in normalized for alias in aliases)
 
 
 def is_song_request(text: str) -> bool:
@@ -318,6 +344,8 @@ class GeminiLiveController:
 
             async def send_mic() -> None:
                 chunk_size = int(16000 * 2 * (self.config.chunk_ms / 1000.0))
+                gate = MicNoiseGate(self.config.mic_min_rms)
+                self.logger.info("Live microphone minimum RMS: %s", self.config.mic_min_rms)
                 first_chunk_sent = False
                 assert arecord.stdout is not None
                 try:
@@ -332,7 +360,9 @@ class GeminiLiveController:
                                 raise RuntimeError(message or "arecord stopped unexpectedly")
                             return
                         if self._mic_muted.is_set() or self._speaking.is_set() or self._local_audio_playing.is_set():
+                            gate.remaining = 0
                             continue
+                        chunk = gate.process(chunk)
                         await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm"))
                         if not first_chunk_sent:
                             self.logger.info("Gemini Live microphone audio sent (first chunk)")

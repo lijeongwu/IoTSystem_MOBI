@@ -305,6 +305,7 @@ class MobiApp:
         audio_by_cue = {
             "countdown": self.config.live.rps_countdown_audio,
             "win": self.config.live.rps_win_audio,
+            "draw": self.config.live.rps_draw_audio,
             "again": self.config.live.rps_again_audio,
             "lose": self.config.live.rps_lose_audio,
         }
@@ -406,6 +407,7 @@ def build_config(args: argparse.Namespace) -> RobotConfig:
             voice=args.live_voice,
             record_device=args.live_record_device,
             play_target=args.live_play_target,
+            mic_min_rms=args.live_mic_min_rms,
             sleep_after_s=args.live_sleep_after,
             intro_text=args.live_intro,
         ),
@@ -424,7 +426,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-hand-confidence", type=float, default=0.6)
     parser.add_argument("--min-hand-area", type=float, default=0.04)
     parser.add_argument("--finger-extension", type=float, default=1.2)
-    parser.add_argument("--shake-threshold", type=float, default=1.65)
+    parser.add_argument("--shake-threshold", type=float, default=1.155)
     parser.add_argument("--touch-head", type=int, default=22)
     parser.add_argument("--touch-back", type=int, default=23)
     parser.add_argument("--touch-left-ear", type=int, default=None)
@@ -441,6 +443,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--live-voice", default="Puck")
     parser.add_argument("--live-record-device", default="auto")
     parser.add_argument("--live-play-target", default="auto")
+    parser.add_argument("--live-mic-min-rms", type=int, default=600,
+                        help="Minimum PCM input RMS; higher rejects quieter audio, 0 disables gate.")
     parser.add_argument("--live-sleep-after", type=float, default=10.0)
     parser.add_argument("--live-intro", default="오랜만이야 주인")
     parser.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))

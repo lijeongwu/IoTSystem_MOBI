@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import logging
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -26,9 +27,10 @@ class RpsFrame:
 
 class RpsGame:
     def __init__(self):
+        self.logger = logging.getLogger("mobi.rps")
         self._state = "idle"
         self._state_started_at = time.monotonic()
-        self._samples: list[HandGesture] = []
+        self._samples: list[tuple[float, HandGesture]] = []
         self._mobi_choice: RpsChoice | None = None
         self._result_text = ""
         self._expression: Expression | None = None
@@ -41,8 +43,7 @@ class RpsGame:
             return RpsFrame(active=False)
 
         if self._state == "countdown":
-            if gesture in (HandGesture.ROCK, HandGesture.PAPER, HandGesture.SCISSORS):
-                self._samples.append(gesture)
+            self._samples.append((now, gesture))
             elapsed = now - self._state_started_at
             if elapsed >= 3.0:
                 self._finish_round(now)
@@ -82,7 +83,7 @@ class RpsGame:
         self._pending_audio_cue = "countdown"
 
     def _finish_round(self, now: float) -> None:
-        user_choice = self._stable_user_choice()
+        user_choice = self._stable_user_choice(now)
         if user_choice is None:
             self._state = "result"
             self._state_started_at = now
@@ -94,6 +95,7 @@ class RpsGame:
 
         self._mobi_choice = random.choice(list(RpsChoice))
         outcome = self._outcome_for_mobi(self._mobi_choice, user_choice)
+        self.logger.info("RPS result: user=%s mobi=%s outcome=%s", user_choice.value, self._mobi_choice.value, outcome)
         self._state = "result"
         self._state_started_at = now
 
@@ -108,20 +110,27 @@ class RpsGame:
         else:
             self._result_text = "DRAW"
             self._expression = Expression.SURPRISED
-            self._pending_audio_cue = "again"
+            self._pending_audio_cue = "draw"
 
-    def _stable_user_choice(self) -> RpsChoice | None:
+    def _stable_user_choice(self, now: float | None = None) -> RpsChoice | None:
+        now = time.monotonic() if now is None else now
+        recent = [(seen_at, gesture) for seen_at, gesture in self._samples if 0 <= now - seen_at <= 1.5]
         valid = [
-            gesture
-            for gesture in self._samples
+            (seen_at, gesture)
+            for seen_at, gesture in recent
             if gesture in (HandGesture.ROCK, HandGesture.PAPER, HandGesture.SCISSORS)
         ]
-        if len(valid) < 6:
+        if len(valid) < 4:
+            self.logger.info("RPS AGAIN: too few recent detections valid=%d total=%d", len(valid), len(recent))
+            return None
+        if len(valid) / len(recent) < 0.5 or now - valid[-1][0] > 0.6:
+            self.logger.info("RPS AGAIN: hand lost near reveal valid=%d total=%d", len(valid), len(recent))
             return None
 
-        counts = Counter(valid)
+        counts = Counter(gesture for _, gesture in valid)
         gesture, count = counts.most_common(1)[0]
         if count / len(valid) < 0.65:
+            self.logger.info("RPS AGAIN: inconsistent gesture counts=%s", dict(counts))
             return None
 
         return {

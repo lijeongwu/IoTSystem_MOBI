@@ -102,9 +102,8 @@ class CameraFaceTracker:
         frame = self._camera.capture_array()
         self._frame_count += 1
         if prioritize_hands:
-            self._last_hand_gesture = self._detect_hand_gesture(frame)
-            if self._last_hand_gesture != HandGesture.UNKNOWN:
-                return self._mark_lost_if_needed()
+            self._last_hand_gesture = self._detect_hand_gesture(frame, rps_mode=True)
+            return self._mark_lost_if_needed()
 
         if not prioritize_hands and self._frame_count % self.config.detect_every_n_frames != 0:
             return self._mark_lost_if_needed()
@@ -172,7 +171,7 @@ class CameraFaceTracker:
     def _normalize(self, value: float) -> float:
         return max(-1.0, min(1.0, value * 2.0 - 1.0))
 
-    def _detect_hand_gesture(self, frame) -> HandGesture:
+    def _detect_hand_gesture(self, frame, rps_mode: bool = False) -> HandGesture:
         if self._hand_detector is None:
             return HandGesture.UNKNOWN
 
@@ -191,12 +190,64 @@ class CameraFaceTracker:
         width = max_x - min_x
         height = max_y - min_y
         area = width * height
-        if area < self.config.min_hand_area_ratio:
+        minimum_area = self.config.rps_min_hand_area_ratio if rps_mode else self.config.min_hand_area_ratio
+        if area < minimum_area:
             return HandGesture.UNKNOWN
+
+        if rps_mode:
+            world_hands = getattr(results, "multi_hand_world_landmarks", None)
+            if world_hands:
+                return self._classify_hand_rps(world_hands[0].landmark)
+            return self._classify_hand_rps(landmarks, image_coordinates=True)
 
         extended = self._extended_fingers(landmarks)
         gesture = self._classify_rps_gesture(extended, landmarks)
         return gesture
+
+    def _classify_hand_rps(self, landmarks, image_coordinates: bool = False) -> HandGesture:
+        # World landmarks use equal units on all axes; image y uses image height.
+        y_scale = self.config.height / self.config.width if image_coordinates else 1.0
+
+        def vector(a, b):
+            dx, dy, dz = self._vector(a, b)
+            return dx, dy * y_scale, dz
+
+        states = []
+        scissors_extended = []
+        for base in (5, 9, 13, 17):
+            mcp, pip, dip, tip = landmarks[base:base + 4]
+            lengths = [self._vector_length(vector(a, b)) for a, b in ((mcp, pip), (pip, dip), (dip, tip))]
+            if min(lengths) < 1e-6:
+                states.append(None)
+                if base in (5, 9):
+                    scissors_extended.append(False)
+                continue
+            pip_angle = self._angle_between(vector(pip, mcp), vector(pip, dip))
+            dip_angle = self._angle_between(vector(dip, pip), vector(dip, tip))
+            reach = self._vector_length(vector(mcp, tip)) / sum(lengths)
+            if base in (5, 9):
+                scissors_extended.append(pip_angle >= 140 and dip_angle >= 135 and reach >= 0.78)
+            if pip_angle >= 150 and dip_angle >= 145 and reach >= 0.82:
+                states.append(True)
+            elif pip_angle <= 130 or dip_angle <= 125 or reach <= 0.72:
+                states.append(False)
+            else:
+                states.append(None)
+
+        index, middle, ring, pinky = states
+        straight_count = sum(state is True for state in states)
+        folded_count = sum(state is False for state in states)
+        if straight_count == 0 and folded_count >= 3:
+            return HandGesture.ROCK
+        if (
+            all(scissors_extended)
+            and ring is not True and pinky is not True
+            and (ring is False or pinky is False)
+        ):
+            return HandGesture.SCISSORS
+        if straight_count >= 3:
+            return HandGesture.PAPER
+        return HandGesture.UNKNOWN
 
     def _classify_rps_gesture(self, extended: dict[str, bool], landmarks) -> HandGesture:
         thumb = extended["thumb"]
