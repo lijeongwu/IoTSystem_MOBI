@@ -115,7 +115,9 @@ class MobiApp:
                             self.config.touch.angry_duration_s,
                         )
                     was_rps_active = self.rps.active
-                    rps_state = self.rps.update(hand_gesture)
+                    rps_state = self.rps.update(
+                        hand_gesture, audio_busy=self.live.local_audio_playing,
+                    )
                     if rps_state.active:
                         self.live.mute_mic(True)
                         if rps_state.audio_cue:

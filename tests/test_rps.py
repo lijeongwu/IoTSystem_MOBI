@@ -80,6 +80,42 @@ class GestureTests(unittest.TestCase):
 
 
 class GameTests(unittest.TestCase):
+    def test_retry_waits_for_audio_to_finish(self):
+        for result in ("DRAW", "AGAIN"):
+            with self.subTest(result=result):
+                game = RpsGame()
+                game._state = "result"
+                game._state_started_at = 0.0
+                game._result_text = result
+                with patch("mobi.core.rps_game.time.monotonic", return_value=4.0):
+                    frame = game.update(HandGesture.PAPER, audio_busy=True)
+                    self.assertEqual(frame.overlay_text, result)
+                    self.assertIsNone(frame.audio_cue)
+                with patch("mobi.core.rps_game.time.monotonic", return_value=4.1):
+                    frame = game.update(HandGesture.PAPER, audio_busy=False)
+                    self.assertEqual(frame.overlay_text, "3")
+                    self.assertEqual(frame.audio_cue, "countdown")
+                with patch("mobi.core.rps_game.time.monotonic", return_value=5.2):
+                    self.assertEqual(game.update(HandGesture.PAPER).overlay_text, "2")
+
+    def test_win_and_lose_remain_active_during_audio(self):
+        for result in ("WIN", "LOSE"):
+            game = RpsGame()
+            game._state = "result"
+            game._result_text = result
+            game._state_started_at = 0.0
+            with patch("mobi.core.rps_game.time.monotonic", return_value=5.0):
+                self.assertTrue(game.update(HandGesture.UNKNOWN, audio_busy=True).active)
+                self.assertFalse(game.update(HandGesture.UNKNOWN, audio_busy=False).active)
+
+    def test_result_keeps_minimum_display_time(self):
+        game = RpsGame()
+        game._state = "result"
+        game._state_started_at = 0.0
+        game._result_text = "DRAW"
+        with patch("mobi.core.rps_game.time.monotonic", return_value=0.5):
+            self.assertEqual(game.update(HandGesture.PAPER).overlay_text, "DRAW")
+
     def test_all_nine_outcomes_and_audio_cues(self):
         gestures = {RpsChoice.ROCK: HandGesture.ROCK, RpsChoice.PAPER: HandGesture.PAPER, RpsChoice.SCISSORS: HandGesture.SCISSORS}
         winning_pairs = {(RpsChoice.ROCK, RpsChoice.SCISSORS), (RpsChoice.PAPER, RpsChoice.ROCK), (RpsChoice.SCISSORS, RpsChoice.PAPER)}

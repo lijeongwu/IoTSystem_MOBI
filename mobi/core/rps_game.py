@@ -36,7 +36,7 @@ class RpsGame:
         self._expression: Expression | None = None
         self._pending_audio_cue: str | None = None
 
-    def update(self, gesture: HandGesture) -> RpsFrame:
+    def update(self, gesture: HandGesture, *, audio_busy: bool = False) -> RpsFrame:
         now = time.monotonic()
 
         if self._state == "idle":
@@ -56,7 +56,7 @@ class RpsGame:
             )
 
         if self._state == "result":
-            if now - self._state_started_at >= 1.6:
+            if now - self._state_started_at >= 1.6 and not audio_busy:
                 if self._result_text in ("DRAW", "AGAIN"):
                     self._start_countdown(now)
                     return self.update(gesture)
